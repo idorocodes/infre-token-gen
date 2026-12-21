@@ -2,6 +2,8 @@ import numpy as np
 from test_tokenizer import compiled as tokenizer
 from load_model import tensors as weights
 from load_model import get_w
+import time
+
 
 N_LAYERS = 30
 D = 576
@@ -121,6 +123,8 @@ def forward_pass(token_ids):
     return logits
 
 
+
+
 def tests():
     # 1. Test the forward pass with sample token IDs
     sample_ids = np.array([[1, 200, 300, 400]], dtype=np.int64)
@@ -143,27 +147,31 @@ def tests():
     print("Tokens:", encoded.tokens)
     print("Token IDs:", token_ids)
 
-
-
     # 3. Generate new tokens
     eos_id = tokenizer.token_to_id("<|endoftext|>")
     max_new_tokens = 100
+    generated_count = 0
 
     print("\nGenerating:", text, end="", flush=True)
 
+    total_start = time.perf_counter()
+
     for step in range(max_new_tokens):
+        step_start = time.perf_counter()
+
         sample_ids = np.array([token_ids], dtype=np.int64)
-
         logits = forward_pass(sample_ids)
-
-        print(
-            f"\n[Step {step + 1}] Input: {sample_ids.shape}, "
-            f"Logits: {logits.shape}",
-            flush=True
-        )
 
         # Select the most likely next token
         next_id = int(np.argmax(logits[0, -1]))
+
+        step_time = time.perf_counter() - step_start
+
+        print(
+            f"\n[Step {step + 1}] Input: {sample_ids.shape}, "
+            f"Logits: {logits.shape} | Time: {step_time:.3f}s",
+            flush=True
+        )
 
         # Stop if the model generates EOS
         if next_id == eos_id:
@@ -172,13 +180,17 @@ def tests():
 
         # Append the predicted token to the sequence
         token_ids.append(next_id)
+        generated_count += 1
 
         # Decode and display the generated token
         print(tokenizer.decode([next_id]), end="", flush=True)
 
-    print("\n\nGeneration complete.")
+    total_time = time.perf_counter() - total_start
+    tok_per_sec = generated_count / total_time if total_time > 0 else 0
+
+    print(f"\n\nGeneration complete.")
+    print(f"Generated {generated_count} tokens in {total_time:.2f}s ({tok_per_sec:.2f} tok/s)")
 
 
 if __name__ == "__main__":
     tests()
-
