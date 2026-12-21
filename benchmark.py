@@ -29,7 +29,7 @@ def run_benchmark(
         repetition_penalty=repetition_penalty,
     )
     t_prefill = time.perf_counter() - t0
-    ttft = t_prefill  # Time-To-First-Token
+    ttft = t_prefill  
 
     # --- DECODE ---
     t_decode_start = time.perf_counter()
