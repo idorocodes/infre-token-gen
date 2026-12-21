@@ -152,10 +152,11 @@ def forward_pass(input_ids, kv_cache=None, last_token_only=False):
 
 
 def sample_next_token(
-    logits, token_ids, temperature=0.3, top_k=10, repetition_penalty=1.15
+    logits, token_ids, temperature=0.3, top_k=10, top_p=0.9, repetition_penalty=1.15
 ):
     logits = logits.astype(np.float32, copy=True)
 
+    # 1. Repetition penalty
     if repetition_penalty != 1.0:
         for tid in set(token_ids):
             if logits[tid] > 0:
@@ -163,22 +164,43 @@ def sample_next_token(
             else:
                 logits[tid] *= repetition_penalty
 
+    # 2. Greedy fallback
     if temperature <= 0:
         return int(np.argmax(logits))
 
+    # 3. Temperature
     logits = logits / temperature
 
+    # 4. Top-k filtering
     if top_k is not None and top_k > 0:
         top_k = min(top_k, logits.shape[-1])
         threshold = np.partition(logits, -top_k)[-top_k]
         logits[logits < threshold] = -np.inf
+
+    # 5. Top-p (nucleus) filtering
+    if top_p is not None and 0.0 < top_p < 1.0:
+        sorted_indices = np.argsort(logits)[::-1]
+        sorted_logits = logits[sorted_indices]
+        sorted_probs = softmax(sorted_logits, axis=-1)
+        cumulative_probs = np.cumsum(sorted_probs)
+
+        to_remove = cumulative_probs > top_p
+        to_remove[1:] = to_remove[:-1].copy()
+        to_remove[0] = False
+
+        logits[sorted_indices[to_remove]] = -np.inf
 
     probs = softmax(logits, axis=-1)
     return int(np.random.choice(len(probs), p=probs))
 
 
 def generate(
-    prompt, max_new_tokens=50, temperature=0.3, top_k=10, repetition_penalty=1.15
+    prompt,
+    max_new_tokens=50,
+    temperature=0.3,
+    top_k=10,
+    top_p=0.9,
+    repetition_penalty=1.15,
 ):
     encoded = tokenizer.encode(prompt)
     token_ids = list(encoded.ids)
@@ -193,7 +215,12 @@ def generate(
     input_ids = np.array([token_ids], dtype=np.int64)
     logits, kv_cache = forward_pass(input_ids, kv_cache=None, last_token_only=True)
     next_id = sample_next_token(
-        logits[0, -1], token_ids, temperature, top_k, repetition_penalty
+        logits[0, -1],
+        token_ids,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        repetition_penalty=repetition_penalty,
     )
 
     # Decode
@@ -210,7 +237,12 @@ def generate(
             next_input, kv_cache=kv_cache, last_token_only=True
         )
         next_id = sample_next_token(
-            logits[0, -1], token_ids, temperature, top_k, repetition_penalty
+            logits[0, -1],
+            token_ids,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
         )
 
     elapsed = time.perf_counter() - start_time
@@ -220,9 +252,10 @@ def generate(
 
 if __name__ == "__main__":
     generate(
-        "pub fn fibonacci(n:i32) -> i32\n    ",
+        "pub fn fibonacci(n: i32) -> i32 {\n    ",
         max_new_tokens=60,
         temperature=0.2,
         top_k=10,
+        top_p=0.9,
         repetition_penalty=1.05,
     )
