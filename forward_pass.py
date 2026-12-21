@@ -1,9 +1,7 @@
+import time
 import numpy as np
 from test_tokenizer import compiled as tokenizer
-from load_model import tensors as weights
 from load_model import get_w
-import time
-
 
 N_LAYERS = 30
 D = 576
@@ -12,6 +10,7 @@ H_KV = 3
 D_K = 64
 EPS = 1e-5
 ROPE_THETA = 100000.0
+MAX_SEQ_LEN = 2048
 
 
 def rms_norm(x, g, eps=EPS):
@@ -24,173 +23,206 @@ def silu(z):
 
 
 def precompute_rope(seq_len, head_dim=D_K, theta=ROPE_THETA):
-    # Frequencies for the first half of the head dimension
     freqs = 1.0 / (theta ** (np.arange(0, head_dim, 2, dtype=np.float32) / head_dim))
     t = np.arange(seq_len, dtype=np.float32)
-    angles = np.outer(t, freqs)  # shape: (T, D_K // 2)
-    # Match HuggingFace Llama non-interleaved layout: (1, 1, T, D_K)
+    angles = np.outer(t, freqs)
     cos = np.cos(angles)[None, None, :, :]
     sin = np.sin(angles)[None, None, :, :]
     return np.concatenate([cos, cos], axis=-1), np.concatenate([sin, sin], axis=-1)
 
 
 def apply_rope(x, cos, sin):
-    # x shape: (B, n_heads, T, D_K)
-    # Rotate halves (HuggingFace / SmolLM2 uses rope_interleaved=False)
     half = x.shape[-1] // 2
     x1, x2 = x[..., :half], x[..., half:]
     rotated = np.concatenate([-x2, x1], axis=-1)
     return (x * cos) + (rotated * sin)
 
 
-def softmax(x):
-    x_max = np.max(x, axis=-1, keepdims=True)
+def softmax(x, axis=-1):
+    x_max = np.max(x, axis=axis, keepdims=True)
     e = np.exp(x - x_max)
-    return e / np.sum(e, axis=-1, keepdims=True)
+    return e / np.sum(e, axis=axis, keepdims=True)
 
 
-def forward_pass(token_ids):
-    B, T = token_ids.shape
-    W_emb = get_w("model.embed_tokens.weight")
-    x = W_emb[token_ids]
+# --- PRECOMPUTE ONCE AT STARTUP ---
+COS_ALL, SIN_ALL = precompute_rope(MAX_SEQ_LEN)
 
-    cos, sin = precompute_rope(T)
+W_EMB = np.ascontiguousarray(get_w("model.embed_tokens.weight"), dtype=np.float32)
+W_EMB_T = np.ascontiguousarray(W_EMB.T, dtype=np.float32)
+W_NORM = np.ascontiguousarray(get_w("model.norm.weight"), dtype=np.float32)
 
-    mask = np.triu(np.ones((T, T), dtype=np.float32), k=1) * -1e9
+LAYERS = []
+for i in range(N_LAYERS):
+    LAYERS.append(
+        {
+            "in_norm": np.ascontiguousarray(
+                get_w(f"model.layers.{i}.input_layernorm.weight"), dtype=np.float32
+            ),
+            "q_T": np.ascontiguousarray(
+                get_w(f"model.layers.{i}.self_attn.q_proj.weight").T, dtype=np.float32
+            ),
+            "k_T": np.ascontiguousarray(
+                get_w(f"model.layers.{i}.self_attn.k_proj.weight").T, dtype=np.float32
+            ),
+            "v_T": np.ascontiguousarray(
+                get_w(f"model.layers.{i}.self_attn.v_proj.weight").T, dtype=np.float32
+            ),
+            "o_T": np.ascontiguousarray(
+                get_w(f"model.layers.{i}.self_attn.o_proj.weight").T, dtype=np.float32
+            ),
+            "post_norm": np.ascontiguousarray(
+                get_w(f"model.layers.{i}.post_attention_layernorm.weight"),
+                dtype=np.float32,
+            ),
+            "gate_T": np.ascontiguousarray(
+                get_w(f"model.layers.{i}.mlp.gate_proj.weight").T, dtype=np.float32
+            ),
+            "up_T": np.ascontiguousarray(
+                get_w(f"model.layers.{i}.mlp.up_proj.weight").T, dtype=np.float32
+            ),
+            "down_T": np.ascontiguousarray(
+                get_w(f"model.layers.{i}.mlp.down_proj.weight").T, dtype=np.float32
+            ),
+        }
+    )
+
+
+def forward_pass(input_ids, kv_cache=None, last_token_only=False):
+    B, T = input_ids.shape
+    x = W_EMB[input_ids]  # (B, T, D)
+
+    past_len = 0 if kv_cache is None else kv_cache[0][0].shape[2]
+    total_len = past_len + T
+
+    cos = COS_ALL[:, :, past_len:total_len, :]
+    sin = SIN_ALL[:, :, past_len:total_len, :]
+
+    new_kv_cache = []
+    n_rep = H // H_KV
+    scale = 1.0 / np.sqrt(D_K)
 
     for i in range(N_LAYERS):
-        prefix = f"model.layers.{i}"
+        lw = LAYERS[i]
 
-        # --- Attention Block ---
-        # Step 2: RMSNorm before Attention
-        h = rms_norm(x, get_w(f"{prefix}.input_layernorm.weight"))
+        # 1. Input RMSNorm
+        norm1 = rms_norm(x, lw["in_norm"])
 
-        # Project to Q, K, V (Note: PyTorch linear weights are stored transposed as .T)
-        q = (
-            (h @ get_w(f"{prefix}.self_attn.q_proj.weight").T)
-            .reshape(B, T, H, D_K)
-            .transpose(0, 2, 1, 3)
-        )
-        k = (
-            (h @ get_w(f"{prefix}.self_attn.k_proj.weight").T)
-            .reshape(B, T, H_KV, D_K)
-            .transpose(0, 2, 1, 3)
-        )
-        v = (
-            (h @ get_w(f"{prefix}.self_attn.v_proj.weight").T)
-            .reshape(B, T, H_KV, D_K)
-            .transpose(0, 2, 1, 3)
-        )
+        # 2. Q, K, V projections
+        q = (norm1 @ lw["q_T"]).reshape(B, T, H, D_K).transpose(0, 2, 1, 3)
+        k = (norm1 @ lw["k_T"]).reshape(B, T, H_KV, D_K).transpose(0, 2, 1, 3)
+        v = (norm1 @ lw["v_T"]).reshape(B, T, H_KV, D_K).transpose(0, 2, 1, 3)
 
-        # Apply RoPE to Q and K
+        # 3. RoPE
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
-        # Grouped Query Attention (GQA): repeat each K/V head 3 times so 3 -> 9 heads
-        repeats = H // H_KV  # 9 // 3 = 3
-        k = np.repeat(k, repeats, axis=1)
-        v = np.repeat(v, repeats, axis=1)
+        # 4. Append to KV cache
+        if kv_cache is not None:
+            k_past, v_past = kv_cache[i]
+            k = np.concatenate([k_past, k], axis=2)
+            v = np.concatenate([v_past, v], axis=2)
+        new_kv_cache.append((k, v))
 
-        # Scaled dot-product attention
-        scores = (q @ k.transpose(0, 1, 3, 2)) / np.sqrt(D_K)
-        scores = scores + mask
-        attn_weights = softmax(scores)
+        # 5. Repeat K, V heads for GQA
+        k_rep = np.repeat(k, n_rep, axis=1)
+        v_rep = np.repeat(v, n_rep, axis=1)
 
-        # Mix values and merge 9 heads back into 576
-        attn_out = (attn_weights @ v).transpose(0, 2, 1, 3).reshape(B, T, D)
-        attn_out = attn_out @ get_w(f"{prefix}.self_attn.o_proj.weight").T
+        # 6. Attention
+        scores = (q @ k_rep.transpose(0, 1, 3, 2)) * scale
+        if T > 1:
+            mask = np.triu(np.ones((T, total_len), dtype=bool), k=1 + past_len)
+            scores = np.where(mask, -np.inf, scores)
 
-        # Residual connection
-        x = x + attn_out
+        attn_out = (
+            (softmax(scores, axis=-1) @ v_rep).transpose(0, 2, 1, 3).reshape(B, T, D)
+        )
+        x = x + (attn_out @ lw["o_T"])
 
-        # --- SwiGLU MLP Block ---
-        # Step 4a: RMSNorm before MLP
-        h = rms_norm(x, get_w(f"{prefix}.post_attention_layernorm.weight"))
+        # 7. SwiGLU MLP
+        norm2 = rms_norm(x, lw["post_norm"])
+        x = x + ((silu(norm2 @ lw["gate_T"]) * (norm2 @ lw["up_T"])) @ lw["down_T"])
 
-        # Step 4b: SwiGLU (gate * up -> down)
-        gate = silu(h @ get_w(f"{prefix}.mlp.gate_proj.weight").T)
-        up = h @ get_w(f"{prefix}.mlp.up_proj.weight").T
-        mlp_out = (gate * up) @ get_w(f"{prefix}.mlp.down_proj.weight").T
+    # Final norm & LM head
+    x = rms_norm(x, W_NORM)
+    if last_token_only:
+        x = x[:, -1:, :]
+    logits = x @ W_EMB_T
 
-        # Residual connection
-        x = x + mlp_out
-
-    # Step 6: Final Norm -> Logits
-    x = rms_norm(x, get_w("model.norm.weight"))
-
-    # Tied embeddings: reuse W_emb.T as the final output projection
-    logits = x @ W_emb.T  # shape: (B, T, 49152)
-    return logits
+    return logits, new_kv_cache
 
 
+def sample_next_token(
+    logits, token_ids, temperature=0.3, top_k=10, repetition_penalty=1.15
+):
+    logits = logits.astype(np.float32, copy=True)
+
+    if repetition_penalty != 1.0:
+        for tid in set(token_ids):
+            if logits[tid] > 0:
+                logits[tid] /= repetition_penalty
+            else:
+                logits[tid] *= repetition_penalty
+
+    if temperature <= 0:
+        return int(np.argmax(logits))
+
+    logits = logits / temperature
+
+    if top_k is not None and top_k > 0:
+        top_k = min(top_k, logits.shape[-1])
+        threshold = np.partition(logits, -top_k)[-top_k]
+        logits[logits < threshold] = -np.inf
+
+    probs = softmax(logits, axis=-1)
+    return int(np.random.choice(len(probs), p=probs))
 
 
-def tests():
-    # 1. Test the forward pass with sample token IDs
-    sample_ids = np.array([[1, 200, 300, 400]], dtype=np.int64)
-    logits = forward_pass(sample_ids)
-
-    print("=== Basic Forward Pass Test ===")
-    print("Input shape:", sample_ids.shape)
-    print("Logits shape:", logits.shape)
-
-    next_token_id = int(np.argmax(logits[0, -1]))
-    print("Predicted next token ID:", next_token_id)
-
-    # 2. Test with a real text prompt
-    text = "The capital of Nigeria is"
-    encoded = tokenizer.encode(text)
-    token_ids = encoded.ids
-
-    print("\n=== Text Generation Test ===")
-    print("Prompt:", text)
-    print("Tokens:", encoded.tokens)
-    print("Token IDs:", token_ids)
-
-    # 3. Generate new tokens
+def generate(
+    prompt, max_new_tokens=50, temperature=0.3, top_k=10, repetition_penalty=1.15
+):
+    encoded = tokenizer.encode(prompt)
+    token_ids = list(encoded.ids)
     eos_id = tokenizer.token_to_id("<|endoftext|>")
-    max_new_tokens = 100
+
+    print(prompt, end="", flush=True)
+
+    start_time = time.perf_counter()
     generated_count = 0
 
-    print("\nGenerating:", text, end="", flush=True)
+    # Prefill (only compute logits for the last token)
+    input_ids = np.array([token_ids], dtype=np.int64)
+    logits, kv_cache = forward_pass(input_ids, kv_cache=None, last_token_only=True)
+    next_id = sample_next_token(
+        logits[0, -1], token_ids, temperature, top_k, repetition_penalty
+    )
 
-    total_start = time.perf_counter()
-
-    for step in range(max_new_tokens):
-        step_start = time.perf_counter()
-
-        sample_ids = np.array([token_ids], dtype=np.int64)
-        logits = forward_pass(sample_ids)
-
-        # Select the most likely next token
-        next_id = int(np.argmax(logits[0, -1]))
-
-        step_time = time.perf_counter() - step_start
-
-        print(
-            f"\n[Step {step + 1}] Input: {sample_ids.shape}, "
-            f"Logits: {logits.shape} | Time: {step_time:.3f}s",
-            flush=True
-        )
-
-        # Stop if the model generates EOS
+    # Decode
+    for _ in range(max_new_tokens):
         if next_id == eos_id:
-            print("\n[EOS token generated]")
             break
 
-        # Append the predicted token to the sequence
         token_ids.append(next_id)
         generated_count += 1
-
-        # Decode and display the generated token
         print(tokenizer.decode([next_id]), end="", flush=True)
 
-    total_time = time.perf_counter() - total_start
-    tok_per_sec = generated_count / total_time if total_time > 0 else 0
+        next_input = np.array([[next_id]], dtype=np.int64)
+        logits, kv_cache = forward_pass(
+            next_input, kv_cache=kv_cache, last_token_only=True
+        )
+        next_id = sample_next_token(
+            logits[0, -1], token_ids, temperature, top_k, repetition_penalty
+        )
 
-    print(f"\n\nGeneration complete.")
-    print(f"Generated {generated_count} tokens in {total_time:.2f}s ({tok_per_sec:.2f} tok/s)")
+    elapsed = time.perf_counter() - start_time
+    tok_per_sec = generated_count / elapsed if elapsed > 0 else 0
+    print(f"\n\n[{generated_count} tokens in {elapsed:.2f}s | {tok_per_sec:.2f} tok/s]")
 
 
 if __name__ == "__main__":
-    tests()
+    generate(
+        "pub fn fibonacci(n:i32) -> i32\n    ",
+        max_new_tokens=60,
+        temperature=0.2,
+        top_k=10,
+        repetition_penalty=1.05,
+    )
