@@ -8,3 +8,4 @@ venv/
 *.pth
 *.bin
 smollm2-135m/
+.env

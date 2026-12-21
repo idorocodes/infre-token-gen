@@ -13,4 +13,4 @@ sentences = [
     "Nous allons construire quelque chose.",
 ]
 
-compiled = tokenizer.compile()
+compiled = tokenizer

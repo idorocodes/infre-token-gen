@@ -140,8 +140,10 @@ def tests():
 
     print("\n=== Text Generation Test ===")
     print("Prompt:", text)
-    print("Tokens:", tokenizer.decode_tokens(encoded))
+    print("Tokens:", encoded.tokens)
     print("Token IDs:", token_ids)
+
+
 
     # 3. Generate new tokens
     eos_id = tokenizer.token_to_id("<|endoftext|>")
@@ -177,4 +179,6 @@ def tests():
     print("\n\nGeneration complete.")
 
 
-tests()
+if __name__ == "__main__":
+    tests()
+
